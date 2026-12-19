@@ -421,13 +421,87 @@ Livebook notes are in [notebooks/demo.livemd](https://github.com/diavasis/diavas
 
 ## Test
 
-`mix coveralls` runs the suite and enforces the floor in `coveralls.json`. Tests tagged `:integration` talk to a Diavasi server and stay out of that run. Include them with:
+From a checkout:
+
+```bash
+mix deps.get
+mix test
+```
+
+`mix test` runs the doctests and the unit tests. Tests tagged `:integration` stay out of that run. `mix coveralls` is the same suite and enforces the floor in `coveralls.json`. CI also runs `mix format --check-formatted` and `mix credo --strict`.
+
+The integration test talks to a Diavasi server. Include it with:
 
 ```bash
 mix test --include integration
 ```
 
-With `DIAVASI_DATA_ADDR`, `DIAVASI_CA`, and `DIAVASI_API_TOKEN` set, the integration test consumes `DIAVASI_TOTAL` records (default 8) from `DIAVASI_GROUP`. Without those variables it passes without connecting.
+With `DIAVASI_DATA_ADDR`, `DIAVASI_CA`, and `DIAVASI_API_TOKEN` set, that test consumes `DIAVASI_TOTAL` records (default 8) from `DIAVASI_GROUP` (default `sdk`, not `demo`) as consumer `elixir-test`. Without those variables it passes without connecting. A finished synthetic group leaves the consume waiting on heartbeats. Pause, delete, create, and start that group before another live run. Delete returns 409 while the group is running, and start resumes the cursor.
+
+Nack and Renew need a Diavasi server 0.15.0 or newer. RetryAfter needs 0.16.0 or newer. Use a server at 0.16.0 or newer for the full 0.2.0 suite.
+
+### Local server
+
+From the server repository, start a current build:
+
+```bash
+./target/debug/diavasi serve \
+  --bind 127.0.0.1:7700 --data-bind 127.0.0.1:7710 \
+  --store /tmp/diavasi-sdk/state --token sdk-demo
+```
+
+The data-plane CA is `/tmp/diavasi-sdk/dataplane-ca.crt`. Create a synthetic group, then start it:
+
+```bash
+curl -fsS -X POST -H "Authorization: Bearer sdk-demo" \
+  http://127.0.0.1:7700/v1/groups/demo/pause || true
+curl -fsS -X DELETE -H "Authorization: Bearer sdk-demo" \
+  http://127.0.0.1:7700/v1/groups/demo || true
+curl -fsS -H "Authorization: Bearer sdk-demo" -H "content-type: application/json" \
+  -d '{"group_id":"demo","total_records":8,"payload_size":8,"max_buffer_records":64,"max_buffer_bytes":65536,"batch_max_records":4,"batch_timeout_ms":200,"ordering_contract":"synthetic-u64"}' \
+  http://127.0.0.1:7700/v1/groups
+curl -fsS -X POST -H "Authorization: Bearer sdk-demo" \
+  http://127.0.0.1:7700/v1/groups/demo/start
+```
+
+Then run the live tests against that group:
+
+```bash
+export DIAVASI_DATA_ADDR=127.0.0.1:7710
+export DIAVASI_CA=/tmp/diavasi-sdk/dataplane-ca.crt
+export DIAVASI_API_TOKEN=sdk-demo
+export DIAVASI_GROUP=demo
+export DIAVASI_TOTAL=8
+mix test --include integration
+```
+
+The same reset belongs before each CLI run in the Run section. After the live tests, `demo` has already delivered its 8 records, so a second consume of that group waits on heartbeats until you reset it.
+
+Retry, poison, and RetryAfter use `batch_max_records` 1, so one nack affects one record. Renew uses `batch_max_records` 4 and `batch_timeout_ms` 1000. Recreate `demo` with those values before each of these runs:
+
+```bash
+# Retry: batch_max_records 1, batch_timeout_ms 1000. Prints redelivered.
+mix diavasi.consume --addr 127.0.0.1:7710 --ca /tmp/diavasi-sdk/dataplane-ca.crt \
+  --token sdk-demo --group demo --consumer elixir --total 8 --nack-first
+
+# Poison record 3: batch_max_records 1. record_ids omits 3.
+# GET /v1/groups/demo/quarantine has identity [{"U64": 3}], reason poison_nack, note demo_poison.
+mix diavasi.consume --addr 127.0.0.1:7710 --ca /tmp/diavasi-sdk/dataplane-ca.crt \
+  --token sdk-demo --group demo --consumer elixir --total 8 --poison-record 3
+
+# RetryAfter: batch_max_records 1, batch_timeout_ms 1000. Prints retry_gap_ms.
+mix diavasi.consume --addr 127.0.0.1:7710 --ca /tmp/diavasi-sdk/dataplane-ca.crt \
+  --token sdk-demo --group demo --consumer elixir --total 8 --retry-after-ms 500
+
+# Renew: batch_max_records 4, batch_timeout_ms 1000. Prints renews.
+mix diavasi.consume --addr 127.0.0.1:7710 --ca /tmp/diavasi-sdk/dataplane-ca.crt \
+  --token sdk-demo --group demo --consumer elixir --total 8 \
+  --slow-ms 2500 --auto-renew
+```
+
+A successful basic run prints 8 `record_ids`, non-zero `ack_attempts`, and `renews 0`. `--nack-first` prints `redelivered` with two different attempt ids. `--retry-after-ms 500` prints `retry_gap_ms` of at least 500. `--slow-ms 2500 --auto-renew` prints `renews` of at least 1, and `deliveries` matches `ack_attempts`.
+
+The reset commands and the same scenarios for every client are in the server repository's [clients/README.md](https://github.com/diavasis/diavasi/blob/main/clients/README.md).
 
 ## Mocks
 
