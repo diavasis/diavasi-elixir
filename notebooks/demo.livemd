@@ -12,7 +12,7 @@ Mix.install([
 
 This notebook starts `diavasi serve`, synthetic groups, and the Python and Elixir clients. Each group uses the built-in `u64` generator (`total_records`, `batch_max_records`), so the notebook does not register a database connection. A group that reads an adapter sets `connection_id` and `source_spec` on `POST /v1/groups` instead.
 
-Build the server from [diavasi](https://github.com/diavasis/diavasi) and put the `diavasi` binary on `PATH`. Install the Python client with `pip install diavasi-client==0.1.0`. The Python CLI prints `record_ids` and `batch_ids`. `Diavasi.Client.run/1` returns `{:ok, record_ids, batch_ids}`.
+Build the server from [diavasi](https://github.com/diavasis/diavasi) and put the `diavasi` binary on `PATH`. Install the Python client with `pip install diavasi-client==0.2.0`. The Python CLI prints `record_ids` and `batch_ids`. `Diavasi.Client.run/1` returns `{:ok, record_ids, batch_ids}`. This notebook uses `diavasi_client` 0.2.0.
 
 ## Setup
 
@@ -25,7 +25,7 @@ bin =
 python =
   System.get_env("DIAVASI_PYTHON") ||
     System.find_executable("python3") ||
-    raise "python3 is not on PATH; pip install diavasi-client==0.1.0"
+    raise "python3 is not on PATH; pip install diavasi-client==0.2.0"
 
 python_env =
   case System.get_env("DIAVASI_PYTHONPATH") do
@@ -157,6 +157,20 @@ Kino.Layout.grid(
   ],
   columns: 1
 )
+```
+
+## Decisions
+
+Package version 0.2.0. Nack and Renew need a Diavasi server 0.15.0 or newer. RetryAfter needs 0.16.0 or newer. `nil` acks. A bad reason raises `ArgumentError` and sends nothing.
+
+```elixir
+batch = %Diavasi.Data.V1.RecordBatch{batch_id: 1, attempt_id: 2}
+
+retry = %Diavasi.Decision.Retry{}
+poison = %Diavasi.Decision.Poison{reason: "demo_poison"}
+
+nack = Diavasi.Decision.to_nack(batch, poison)
+{nack.poison, nack.class, nack.reason, nack.attempt_id}
 ```
 
 ## Consume with both clients

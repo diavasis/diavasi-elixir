@@ -72,7 +72,7 @@ defmodule Diavasi.Examples.StageConsumer do
           )
         end)
 
-        :ok = Diavasi.Client.ack(client, batch.batch_id)
+        :ok = Diavasi.Client.ack(client, batch.batch_id, batch.attempt_id)
         seen + length(batch.records)
       end)
 

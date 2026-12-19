@@ -31,6 +31,16 @@ defmodule Diavasi.Client.Behaviour do
         def ack(_client, batch_id) when is_integer(batch_id), do: :ok
 
         @impl true
+        def ack(_client, batch_id, attempt_id)
+            when is_integer(batch_id) and is_integer(attempt_id), do: :ok
+
+        @impl true
+        def nack(_client, _batch, _decision), do: :ok
+
+        @impl true
+        def renew(_client, _batch), do: :ok
+
+        @impl true
         def leave(_client), do: :ok
 
         @impl true
@@ -82,8 +92,9 @@ defmodule Diavasi.Client.Behaviour do
   @typedoc """
   Batch yielded by `c:next_batch/1` and `c:stream/1`.
 
-  `batch_id` is the integer passed to `c:ack/2`. `records` is a list of
-  `Diavasi.Data.V1.Record` structs (`record_id` and `payload`).
+  `batch_id` and `attempt_id` are the integers passed to `c:ack/3`. `records`
+  is a list of `Diavasi.Data.V1.Record` structs (`record_id` and `payload`).
+  `attempt_id` and `lease_deadline_unix_ms` are zero when the server omits them.
 
   ## Examples
 
@@ -107,6 +118,12 @@ defmodule Diavasi.Client.Behaviour do
           start_option()
           | {:total, non_neg_integer()}
           | {:halt_after, non_neg_integer()}
+          | {:stats, boolean()}
+          | {:nack_first, boolean()}
+          | {:poison_record, non_neg_integer()}
+          | {:retry_after_ms, non_neg_integer()}
+          | {:slow_ms, non_neg_integer()}
+          | {:auto_renew, boolean()}
 
   @typedoc """
   Keyword list for `c:run/1`.
@@ -179,6 +196,42 @@ defmodule Diavasi.Client.Behaviour do
   @callback ack(client :: term(), batch_id :: non_neg_integer()) :: :ok
 
   @doc """
+  Ack `batch_id` on `client` with `attempt_id`.
+
+  Returns `:ok`. The real client sends that attempt id. `c:ack/2` sends 0.
+
+  ## Examples
+
+      def ack(_client, batch_id, attempt_id)
+          when is_integer(batch_id) and is_integer(attempt_id), do: :ok
+  """
+  @callback ack(client :: term(), batch_id :: non_neg_integer(), attempt_id :: non_neg_integer()) ::
+              :ok
+
+  @doc """
+  Nack `batch` on `client` with a `Diavasi.Decision` struct.
+
+  Returns `:ok`. A bad reason raises `ArgumentError` before a frame is sent.
+  Nack needs a server 0.15.0 or newer. `Diavasi.Decision.RetryAfter` needs 0.16.0 or newer.
+
+  ## Examples
+
+      def nack(_client, _batch, _decision), do: :ok
+  """
+  @callback nack(client :: term(), batch :: batch(), decision :: Diavasi.Decision.t()) :: :ok
+
+  @doc """
+  Renew the soft lease for `batch`.
+
+  Returns `:ok`. Renew needs a server 0.15.0 or newer.
+
+  ## Examples
+
+      def renew(_client, _batch), do: :ok
+  """
+  @callback renew(client :: term(), batch :: batch()) :: :ok
+
+  @doc """
   Send Leave and half-close the request stream.
 
   Returns `:ok`. The real client exits with `:noproc` if `client` is down, and
@@ -225,5 +278,7 @@ defmodule Diavasi.Client.Behaviour do
       def run(opts), do: {:ok, [opts[:total]], [1]}
   """
   @callback run(run_options()) ::
-              {:ok, [non_neg_integer()], [non_neg_integer()]} | {:error, String.t()}
+              {:ok, [non_neg_integer()], [non_neg_integer()]}
+              | {:ok, [non_neg_integer()], [non_neg_integer()], map()}
+              | {:error, String.t()}
 end

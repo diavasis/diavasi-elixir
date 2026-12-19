@@ -62,6 +62,8 @@ defmodule Diavasi.Examples.Pipeline do
     )
   end
 
+  # `Broadway.Message.failed(message, :poison)` is quarantined from `handle_failed/2`.
+  # Any other failure is a Retry. Both use reason `handler_error`.
   @impl true
   def handle_message(_processor, message, _context) do
     %{client: client, batch: batch} = message.data
@@ -72,10 +74,33 @@ defmodule Diavasi.Examples.Pipeline do
       )
     end)
 
-    :ok = Diavasi.Client.ack(client, batch.batch_id)
+    :ok = Diavasi.Client.ack(client, batch.batch_id, batch.attempt_id)
     Diavasi.Examples.Progress.add(length(batch.records))
     message
   end
+
+  @impl true
+  def handle_failed(messages, _context) do
+    Enum.map(messages, fn message ->
+      %{client: client, batch: batch} = message.data
+
+      decision =
+        if poison_failure?(message.status) do
+          %Diavasi.Decision.Poison{reason: "handler_error"}
+        else
+          %Diavasi.Decision.Retry{reason: "handler_error"}
+        end
+
+      :ok = Diavasi.Client.nack(client, batch, decision)
+      message
+    end)
+  end
+
+  defp poison_failure?({:failed, :poison}), do: true
+  defp poison_failure?({:failed, {:poison, _reason}}), do: true
+  defp poison_failure?({:error, :poison, _stack}), do: true
+  defp poison_failure?({:error, {:poison, _reason}, _stack}), do: true
+  defp poison_failure?(_status), do: false
 end
 
 {:ok, _} = Diavasi.Examples.Progress.start_link()

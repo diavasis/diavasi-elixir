@@ -22,7 +22,7 @@ task =
               )
             end)
 
-            :ok = Diavasi.Client.ack(pid, batch.batch_id)
+            :ok = Diavasi.Client.ack(pid, batch.batch_id, batch.attempt_id)
             seen = seen + length(batch.records)
             if seen >= opts[:total], do: {:halt, seen}, else: {:cont, seen}
           end)

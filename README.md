@@ -5,14 +5,14 @@
 [![Hex Docs](https://img.shields.io/badge/hex-docs-6e4a7e.svg)](https://hexdocs.pm/diavasi_client)
 [![license](https://img.shields.io/github/license/diavasis/diavasi-elixir)](https://github.com/diavasis/diavasi-elixir/blob/main/LICENSE)
 
-`Diavasi.Client` is a supervised consumer of `diavasi.data.v1`. It opens a TLS stream, sends the bearer token, Hello version 1, then JoinGroup. `stream/1` yields batches. The caller acks with `ack/2`. `leave/1` is the clean stop. Dropping the process returns unacked batches to the server. The client stores no cursor and does not dedupe on `record_id`. Reconnect with the same consumer id and the server replays them.
+`Diavasi.Client` is a supervised consumer of `diavasi.data.v1`. It opens a TLS stream, sends the bearer token, Hello version 1, then JoinGroup. `stream/1` yields batches. The caller acks with `ack/3` and that batch's `attempt_id`. `ack/2` sends attempt id 0. `leave/1` is the clean stop. Dropping the process returns unacked batches to the server. The client stores no cursor and does not dedupe on `record_id`. Reconnect with the same consumer id and the server replays them.
 
-`proto/data.proto` in this repository is the copy of `diavasi.data.v1` from [github.com/diavasis/diavasi](https://github.com/diavasis/diavasi) tag `v0.13.0`. The Hex package is `diavasi_client` version 0.1.0. The Mix app is `:diavasi_client`.
+`proto/data.proto` in this repository is the copy of `diavasi.data.v1` from [github.com/diavasis/diavasi](https://github.com/diavasis/diavasi) tag `v0.16.0` (same bytes as `v0.17.0`). The Hex package is `diavasi_client` version 0.2.0. The Mix app is `:diavasi_client`. Nack and Renew need a Diavasi server 0.15.0 or newer. RetryAfter needs 0.16.0 or newer. This client does not read the server version.
 
 ## Install
 
 ```elixir
-{:diavasi_client, "~> 0.1.0"}
+{:diavasi_client, "~> 0.2.0"}
 ```
 
 ## Library
@@ -31,7 +31,7 @@ pid
 |> Diavasi.Client.stream()
 |> Enum.each(fn batch ->
   IO.inspect(batch.batch_id)
-  Diavasi.Client.ack(pid, batch.batch_id)
+  Diavasi.Client.ack(pid, batch.batch_id, batch.attempt_id)
 end)
 
 Diavasi.Client.leave(pid)
@@ -85,7 +85,7 @@ defmodule Demo.Consumer do
           )
         end)
 
-        :ok = Diavasi.Client.ack(state.client, batch.batch_id)
+        :ok = Diavasi.Client.ack(state.client, batch.batch_id, batch.attempt_id)
         seen = state.seen + length(batch.records)
 
         if seen >= state.total do
@@ -139,7 +139,7 @@ task =
               )
             end)
 
-            :ok = Diavasi.Client.ack(pid, batch.batch_id)
+            :ok = Diavasi.Client.ack(pid, batch.batch_id, batch.attempt_id)
             seen = seen + length(batch.records)
             if seen >= opts[:total], do: {:halt, seen}, else: {:cont, seen}
           end)
@@ -163,7 +163,7 @@ end
 ```elixir
 try do
   pid |> Diavasi.Client.stream() |> Enum.each(fn batch ->
-    :ok = Diavasi.Client.ack(pid, batch.batch_id)
+    :ok = Diavasi.Client.ack(pid, batch.batch_id, batch.attempt_id)
   end)
 rescue
   e in RuntimeError -> IO.puts(:stderr, Exception.message(e))
@@ -190,7 +190,7 @@ end)
     )
   end)
 
-  :ok = Diavasi.Client.ack(pid, batch.batch_id)
+  :ok = Diavasi.Client.ack(pid, batch.batch_id, batch.attempt_id)
   batch
 end)
 |> Flow.run()
@@ -254,7 +254,7 @@ defmodule Diavasi.Examples.StageConsumer do
         )
       end)
 
-      :ok = Diavasi.Client.ack(client, batch.batch_id)
+      :ok = Diavasi.Client.ack(client, batch.batch_id, batch.attempt_id)
     end)
 
     {:noreply, [], state}
@@ -330,8 +330,25 @@ defmodule Diavasi.Examples.Pipeline do
       )
     end)
 
-    :ok = Diavasi.Client.ack(client, batch.batch_id)
+    :ok = Diavasi.Client.ack(client, batch.batch_id, batch.attempt_id)
     message
+  end
+
+  @impl true
+  def handle_failed(messages, _context) do
+    Enum.map(messages, fn message ->
+      %{client: client, batch: batch} = message.data
+
+      decision =
+        case message.status do
+          {:failed, :poison} -> %Diavasi.Decision.Poison{reason: "handler_error"}
+          {:failed, {:poison, _reason}} -> %Diavasi.Decision.Poison{reason: "handler_error"}
+          _ -> %Diavasi.Decision.Retry{reason: "handler_error"}
+        end
+
+      :ok = Diavasi.Client.nack(client, batch, decision)
+      message
+    end)
   end
 end
 
@@ -339,7 +356,12 @@ end
   Diavasi.Examples.Pipeline.start_link(Keyword.put(opts, :consumer, "elixir-broadway"))
 ```
 
-`handle_failed/2` is the Broadway hook when `handle_message/3` raises. The ack in `handle_message/3` has already run only when the function returns the message. A raise before `ack/2` leaves the batch unacked, and the server replays it on the next join with the same consumer id.
+`handle_failed/2` runs when `handle_message/3` raises or returns `Broadway.Message.failed/2`. A failed message is a Retry. An error tagged `:poison` (`{:failed, :poison}` or `{:failed, {:poison, reason}}`) is a Poison. Both nack with reason `handler_error`. Settle each batch once. Nack and Renew need server 0.15.0 or newer. RetryAfter needs 0.16.0 or newer.
+
+```elixir
+:ok = Diavasi.Client.nack(pid, batch, %Diavasi.Decision.Retry{})
+:ok = Diavasi.Client.nack(pid, batch, %Diavasi.Decision.Poison{reason: "demo_poison"})
+```
 
 ## Run
 
@@ -379,13 +401,23 @@ mix diavasi.consume --addr 127.0.0.1:7710 --ca /tmp/diavasi-sdk/dataplane-ca.crt
   --token sdk-demo --group demo --consumer elixir --total 8
 ```
 
-Flags: `--addr`, `--ca`, `--token`, `--group`, `--consumer`, `--total`, `--max-in-flight` (default 1), `--halt-after`. The task prints `record_ids` and `batch_ids`.
+Flags: `--addr`, `--ca`, `--token`, `--group`, `--consumer`, `--total`, `--max-in-flight` (default 1), `--halt-after`, `--nack-first`, `--poison-record`, `--retry-after-ms`, `--slow-ms`, `--auto-renew`. The task prints `record_ids`, `batch_ids`, `ack_attempts`, `deliveries`, and `renews`.
+
+`--nack-first` is a Retry of the first batch. `--poison-record N` poisons the batch that contains record id `N` with reason `demo_poison`. `--retry-after-ms` is a RetryAfter of the first batch and needs server 0.16.0 or newer. Nack and Renew need server 0.15.0 or newer.
+
+```bash
+mix diavasi.consume --addr 127.0.0.1:7710 --ca /tmp/diavasi-sdk/dataplane-ca.crt \
+  --token sdk-demo --group demo --consumer elixir --total 8 --nack-first
+
+mix diavasi.consume --addr 127.0.0.1:7710 --ca /tmp/diavasi-sdk/dataplane-ca.crt \
+  --token sdk-demo --group demo --consumer elixir --total 8 --poison-record 4
+```
 
 ```bash
 docker compose -f clients/docker-compose.yml --profile elixir up --abort-on-container-exit
 ```
 
-Livebook notes are in [notebooks/demo.livemd](https://github.com/diavasis/diavasi-elixir/blob/v0.1.0/notebooks/demo.livemd).
+Livebook notes are in [notebooks/demo.livemd](https://github.com/diavasis/diavasi-elixir/blob/v0.2.0/notebooks/demo.livemd).
 
 ## Test
 
