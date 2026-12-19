@@ -24,6 +24,9 @@ defmodule Diavasi.DoctestTest do
   doctest Diavasi.Data.V1.RecordBatch
   doctest Diavasi.Data.V1.Ack
   doctest Diavasi.Data.V1.Nack
+  doctest Diavasi.Data.V1.NackClass
+  doctest Diavasi.Data.V1.Renew
+  doctest Diavasi.Decision
   doctest Diavasi.Data.V1.Heartbeat
   doctest Diavasi.Data.V1.FlowControl
   doctest Diavasi.Data.V1.ErrorMessage

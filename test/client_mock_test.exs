@@ -39,6 +39,16 @@ defmodule Diavasi.ClientMockTest do
     expect(Mock, :ack, fn ^pid, 1 -> :ok end)
     assert :ok = Client.ack(pid, 1)
 
+    expect(Mock, :ack, fn ^pid, 1, 4 -> :ok end)
+    assert :ok = Client.ack(pid, 1, 4)
+
+    batch = %Diavasi.Data.V1.RecordBatch{batch_id: 1, attempt_id: 4}
+    expect(Mock, :nack, fn ^pid, ^batch, %Diavasi.Decision.Retry{} -> :ok end)
+    assert :ok = Client.nack(pid, batch, %Diavasi.Decision.Retry{})
+
+    expect(Mock, :renew, fn ^pid, ^batch -> :ok end)
+    assert :ok = Client.renew(pid, batch)
+
     expect(Mock, :leave, fn ^pid -> :ok end)
     assert :ok = Client.leave(pid)
 

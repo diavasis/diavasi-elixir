@@ -33,7 +33,7 @@ defmodule Demo.Consumer do
           )
         end)
 
-        :ok = Diavasi.Client.ack(state.client, batch.batch_id)
+        :ok = Diavasi.Client.ack(state.client, batch.batch_id, batch.attempt_id)
         seen = state.seen + length(batch.records)
 
         if seen >= state.total do

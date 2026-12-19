@@ -1,7 +1,7 @@
 defmodule Diavasi.MixProject do
   use Mix.Project
 
-  @version "0.1.0"
+  @version "0.2.0"
   @source_url "https://github.com/diavasis/diavasi-elixir"
 
   def project do
@@ -52,6 +52,7 @@ defmodule Diavasi.MixProject do
       files:
         ~w(lib/diavasi lib/diavasi_data lib/mix/tasks/diavasi.consume.ex .formatter.exs mix.exs README.md CHANGELOG.md LICENSE proto),
       licenses: ["Apache-2.0"],
+      maintainers: ["Thanos Vassilakis"],
       links: %{
         "GitHub" => @source_url,
         "Changelog" => "#{@source_url}/blob/v#{@version}/CHANGELOG.md"

@@ -24,7 +24,7 @@ case Diavasi.Client.start_link(opts) do
           )
         end)
 
-        :ok = Diavasi.Client.ack(pid, batch.batch_id)
+        :ok = Diavasi.Client.ack(pid, batch.batch_id, batch.attempt_id)
         batch
       end)
       |> Flow.run()

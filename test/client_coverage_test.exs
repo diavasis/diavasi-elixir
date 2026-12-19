@@ -18,7 +18,8 @@ defmodule Diavasi.ClientCoverageTest do
     Joined,
     Nack,
     Record,
-    RecordBatch
+    RecordBatch,
+    Renew
   }
 
   setup :set_mox_global
@@ -49,8 +50,8 @@ defmodule Diavasi.ClientCoverageTest do
              :hello,
              :join_group,
              :flow_control,
-             {:ack, 1},
-             {:ack, 2},
+             {:ack, 1, 0},
+             {:ack, 2, 0},
              :leave,
              :eof
            ]
@@ -66,7 +67,7 @@ defmodule Diavasi.ClientCoverageTest do
 
     assert {:ok, [4], [7]} = Client.run(opts(total: 8, halt_after: 1))
     assert :leave not in sent_bodies(agent)
-    assert {:ack, 7} in sent_bodies(agent)
+    assert {:ack, 7, 0} in sent_bodies(agent)
     assert :heartbeat in sent_bodies(agent)
   end
 
@@ -241,6 +242,41 @@ defmodule Diavasi.ClientCoverageTest do
 
     assert output =~ "record_ids 8"
     assert output =~ "batch_ids 3"
+    assert output =~ "ack_attempts 0"
+    assert output =~ "deliveries 0"
+    assert output =~ "renews 0"
+
+    script([
+      [data(hello_ack())],
+      [data(joined()), data(batch(1, [1], 5))],
+      [data(batch(1, [1], 6))]
+    ])
+
+    redelivered =
+      ExUnit.CaptureIO.capture_io(fn ->
+        Consume.run(~w(--addr 127.0.0.1:1 --ca ca.pem --token t --group g --total 1 --nack-first))
+      end)
+
+    assert redelivered =~ "redelivered 5 6"
+    assert redelivered =~ "ack_attempts 6"
+    assert redelivered =~ "deliveries 5 6"
+    assert redelivered =~ "record_ids 1"
+
+    script([
+      [data(hello_ack())],
+      [data(joined()), data(batch(1, [1], 5))],
+      [data(batch(1, [1], 8))]
+    ])
+
+    delayed =
+      ExUnit.CaptureIO.capture_io(fn ->
+        Consume.run(
+          ~w(--addr 127.0.0.1:1 --ca ca.pem --token t --group g --total 1 --retry-after-ms 15)
+        )
+      end)
+
+    assert delayed =~ "retry_gap_ms "
+    assert delayed =~ "record_ids 1"
 
     script([
       [data(hello_ack())],
@@ -260,6 +296,141 @@ defmodule Diavasi.ClientCoverageTest do
                Consume.run(~w(--addr 127.0.0.1:1 --ca ca.pem --token t --group g --total 1))
              end)
            ) == {:shutdown, 1}
+  end
+
+  test "run acks with the batch attempt id" do
+    agent =
+      script([
+        [data(hello_ack())],
+        [data(joined()), data(batch(4, [1], 9))]
+      ])
+
+    assert {:ok, [1], [4]} = Client.run(opts(total: 1))
+    assert {:ack, 4, 9} in sent_bodies(agent)
+  end
+
+  test "nack first retries then acks the redelivery" do
+    agent =
+      script([
+        [data(hello_ack())],
+        [data(joined()), data(batch(1, [1, 2], 5))],
+        [data(batch(1, [1, 2], 6))]
+      ])
+
+    assert {:ok, [1, 2], [1], stats} = Client.run(opts(total: 2, nack_first: true, stats: true))
+    assert stats.ack_attempts == [6]
+    assert stats.deliveries == [5, 6]
+    assert stats.redelivered == [{5, 6}]
+    assert {:nack, 1, 5, false, :NACK_CLASS_RETRYABLE, "", 0} in sent_bodies(agent)
+    assert {:ack, 1, 6} in sent_bodies(agent)
+  end
+
+  test "poison record omits that batch and counts toward total" do
+    agent =
+      script([
+        [data(hello_ack())],
+        [data(joined()), data(batch(1, [1], 3)), data(batch(2, [2], 4))]
+      ])
+
+    assert {:ok, [2], [2], stats} = Client.run(opts(total: 2, poison_record: 1, stats: true))
+    assert stats.ack_attempts == [4]
+    assert {:nack, 1, 3, true, :NACK_CLASS_POISON, "demo_poison", 0} in sent_bodies(agent)
+  end
+
+  test "retry after records the gap until redelivery" do
+    agent =
+      script([
+        [data(hello_ack())],
+        [data(joined()), data(batch(1, [1], 5))],
+        [data(batch(1, [1], 8))]
+      ])
+
+    assert {:ok, [1], [1], stats} = Client.run(opts(total: 1, retry_after_ms: 5, stats: true))
+    assert stats.deliveries == [5, 8]
+    assert is_integer(stats.retry_gap_ms) and stats.retry_gap_ms >= 0
+
+    assert {:nack, 1, 5, false, :NACK_CLASS_RETRY_AFTER, "", 5} in sent_bodies(agent)
+  end
+
+  test "a bad nack reason is not sent" do
+    agent =
+      script([
+        [data(hello_ack())],
+        [data(joined()), data(batch(1, [1], 2))]
+      ])
+
+    assert {:ok, pid} = Client.start_link(opts())
+    assert {:ok, batch} = Client.next_batch(pid)
+
+    assert_raise ArgumentError, fn ->
+      Client.nack(pid, batch, %Diavasi.Decision.Poison{reason: "Nope"})
+    end
+
+    refute Enum.any?(sent_bodies(agent), &match?({:nack, _, _, _, _, _, _}, &1))
+    Client.disconnect(pid)
+  end
+
+  test "handle acks nil, poisons, and maps a raised error" do
+    agent =
+      script([
+        [data(hello_ack())],
+        [data(joined()), data(batch(1, [1], 9)), data(batch(2, [2], 10)), data(batch(3, [3], 11))]
+      ])
+
+    assert {:ok, pid} = Client.start_link(opts())
+    assert {:ok, first} = Client.next_batch(pid)
+    assert :ok = Client.handle(pid, first, fn -> nil end)
+
+    assert {:ok, second} = Client.next_batch(pid)
+
+    assert :ok =
+             Client.handle(pid, second, fn -> %Diavasi.Decision.Poison{reason: "demo_poison"} end)
+
+    assert {:ok, third} = Client.next_batch(pid)
+
+    assert :ok =
+             Client.handle(pid, third, fn -> raise "boom" end, on_handler_error: :retry)
+
+    assert {:ack, 1, 9} in sent_bodies(agent)
+    assert {:nack, 2, 10, true, :NACK_CLASS_POISON, "demo_poison", 0} in sent_bodies(agent)
+    assert {:nack, 3, 11, false, :NACK_CLASS_RETRYABLE, "handler_error", 0} in sent_bodies(agent)
+
+    assert_raise RuntimeError, fn ->
+      Client.handle(pid, third, fn -> raise "boom" end)
+    end
+
+    Client.disconnect(pid)
+  end
+
+  test "auto renew fires again before a slow settle" do
+    deadline = System.system_time(:millisecond) + 300
+
+    agent =
+      script([
+        [data(hello_ack())],
+        [data(joined()), data(batch(1, [1], 4, deadline))]
+      ])
+
+    assert {:ok, _ids, _batches, stats} =
+             Client.run(opts(total: 1, slow_ms: 700, auto_renew: true, stats: true))
+
+    renews = for {:renew, 1, 4} <- sent_bodies(agent), do: :ok
+    assert stats.renews >= 2
+    assert length(renews) == stats.renews
+  end
+
+  test "auto renew skips a zero deadline" do
+    agent =
+      script([
+        [data(hello_ack())],
+        [data(joined()), data(batch(1, [1], 4, 0))]
+      ])
+
+    assert {:ok, [1], [1], stats} =
+             Client.run(opts(total: 1, slow_ms: 30, auto_renew: true, stats: true))
+
+    assert stats.renews == 0
+    refute Enum.any?(sent_bodies(agent), &match?({:renew, _, _}, &1))
   end
 
   defp fail_after(messages, opts) do
@@ -298,7 +469,18 @@ defmodule Diavasi.ClientCoverageTest do
   defp body_name(%Envelope{body: {:hello, _}}), do: :hello
   defp body_name(%Envelope{body: {:join_group, _}}), do: :join_group
   defp body_name(%Envelope{body: {:flow_control, _}}), do: :flow_control
-  defp body_name(%Envelope{body: {:ack, %Ack{batch_id: id}}}), do: {:ack, id}
+
+  defp body_name(%Envelope{body: {:ack, %Ack{batch_id: id, attempt_id: attempt}}}),
+    do: {:ack, id, attempt}
+
+  defp body_name(%Envelope{body: {:nack, %Nack{} = nack}}) do
+    {:nack, nack.batch_id, nack.attempt_id, nack.poison, nack.class, nack.reason,
+     nack.retry_after_ms}
+  end
+
+  defp body_name(%Envelope{body: {:renew, %Renew{} = renew}}),
+    do: {:renew, renew.batch_id, renew.attempt_id}
+
   defp body_name(%Envelope{body: {:leave, _}}), do: :leave
   defp body_name(%Envelope{body: {:heartbeat, _}}), do: :heartbeat
 
@@ -316,9 +498,20 @@ defmodule Diavasi.ClientCoverageTest do
   defp joined,
     do: %Envelope{version: 1, body: {:joined, %Joined{group_id: "demo", consumer_id: "elixir"}}}
 
-  defp batch(id, record_ids) do
+  defp batch(id, record_ids, attempt \\ 0, deadline \\ 0) do
     records = Enum.map(record_ids, &%Record{record_id: &1, payload: "x"})
-    %Envelope{version: 1, body: {:record_batch, %RecordBatch{batch_id: id, records: records}}}
+
+    %Envelope{
+      version: 1,
+      body:
+        {:record_batch,
+         %RecordBatch{
+           batch_id: id,
+           records: records,
+           attempt_id: attempt,
+           lease_deadline_unix_ms: deadline
+         }}
+    }
   end
 
   defp error_frame(code, message) do

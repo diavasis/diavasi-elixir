@@ -118,8 +118,10 @@ defmodule Diavasi.Data.V1.RecordBatch do
 
   ## Fields
 
-    * `batch_id` - `non_neg_integer()`. Pass this to `Diavasi.Client.ack/2`.
+    * `batch_id` - `non_neg_integer()`. Pass this to `Diavasi.Client.ack/3` with `attempt_id`.
     * `records` - list of `Diavasi.Data.V1.Record`. May be empty.
+    * `attempt_id` - `non_neg_integer()`. Delivery attempt. Zero means unset.
+    * `lease_deadline_unix_ms` - `non_neg_integer()`. Soft-lease deadline. Zero means unset.
 
   ## Examples
 
@@ -128,14 +130,20 @@ defmodule Diavasi.Data.V1.RecordBatch do
       ...>   records: [%Diavasi.Data.V1.Record{record_id: 1, payload: "hi"}]
       ...> }
       iex> decoded = Diavasi.Data.V1.RecordBatch.decode(Diavasi.Data.V1.RecordBatch.encode(batch))
-      iex> {decoded.batch_id, hd(decoded.records).record_id}
-      {3, 1}
+      iex> {decoded.batch_id, hd(decoded.records).record_id, decoded.attempt_id, decoded.lease_deadline_unix_ms}
+      {3, 1, 0, 0}
+      iex> stamped = %Diavasi.Data.V1.RecordBatch{batch_id: 3, attempt_id: 9, lease_deadline_unix_ms: 50}
+      iex> again = Diavasi.Data.V1.RecordBatch.decode(Diavasi.Data.V1.RecordBatch.encode(stamped))
+      iex> {again.attempt_id, again.lease_deadline_unix_ms}
+      {9, 50}
   """
 
   use Protobuf, protoc_gen_elixir_version: "0.14.1", syntax: :proto3
 
   field(:batch_id, 1, type: :uint64, json_name: "batchId")
   field(:records, 2, repeated: true, type: Diavasi.Data.V1.Record)
+  field(:attempt_id, 3, type: :uint64, json_name: "attemptId")
+  field(:lease_deadline_unix_ms, 4, type: :uint64, json_name: "leaseDeadlineUnixMs")
 end
 
 defmodule Diavasi.Data.V1.Ack do
@@ -145,39 +153,121 @@ defmodule Diavasi.Data.V1.Ack do
   ## Fields
 
     * `batch_id` - `non_neg_integer()`. The `batch_id` from the batch.
+    * `attempt_id` - `non_neg_integer()`. Zero accepts the current lease. `Diavasi.Client.ack/2` sends 0.
 
   ## Examples
 
       iex> ack = %Diavasi.Data.V1.Ack{batch_id: 3}
       iex> decoded = Diavasi.Data.V1.Ack.decode(Diavasi.Data.V1.Ack.encode(ack))
-      iex> decoded.batch_id
-      3
+      iex> {decoded.batch_id, decoded.attempt_id}
+      {3, 0}
+      iex> fenced = %Diavasi.Data.V1.Ack{batch_id: 3, attempt_id: 9}
+      iex> again = Diavasi.Data.V1.Ack.decode(Diavasi.Data.V1.Ack.encode(fenced))
+      iex> again.attempt_id
+      9
   """
 
   use Protobuf, protoc_gen_elixir_version: "0.14.1", syntax: :proto3
 
   field(:batch_id, 1, type: :uint64, json_name: "batchId")
+  field(:attempt_id, 2, type: :uint64, json_name: "attemptId")
+end
+
+defmodule Diavasi.Data.V1.NackClass do
+  @moduledoc """
+  How a `Diavasi.Data.V1.Nack` should be retried.
+
+  `poison: true` still quarantines, whatever this says.
+
+    * `:NACK_CLASS_UNSPECIFIED` - `0`. Use the `poison` flag.
+    * `:NACK_CLASS_RETRYABLE` - `1`. Requeue with the group's backoff.
+    * `:NACK_CLASS_POISON` - `2`. Quarantine this identity.
+    * `:NACK_CLASS_RETRY_AFTER` - `3`. Requeue after `retry_after_ms`.
+
+  ## Examples
+
+      iex> Diavasi.Data.V1.NackClass.value(:NACK_CLASS_RETRYABLE)
+      1
+      iex> Diavasi.Data.V1.NackClass.value(:NACK_CLASS_POISON)
+      2
+      iex> Diavasi.Data.V1.NackClass.key(3)
+      :NACK_CLASS_RETRY_AFTER
+  """
+
+  use Protobuf, enum: true, protoc_gen_elixir_version: "0.14.1", syntax: :proto3
+
+  field(:NACK_CLASS_UNSPECIFIED, 0)
+  field(:NACK_CLASS_RETRYABLE, 1)
+  field(:NACK_CLASS_POISON, 2)
+  field(:NACK_CLASS_RETRY_AFTER, 3)
 end
 
 defmodule Diavasi.Data.V1.Nack do
   @moduledoc """
-  Reserved batch rejection. `Diavasi.Client` does not send this message.
+  Negative acknowledgement. Requeue, delay, or quarantine one batch.
+
+  Needs a Diavasi server 0.15.0 or newer. `class` `:NACK_CLASS_RETRY_AFTER` needs 0.16.0 or newer.
 
   ## Fields
 
     * `batch_id` - `non_neg_integer()`.
+    * `attempt_id` - `non_neg_integer()`. When set, must match the current lease.
+    * `poison` - `boolean()`. `Diavasi.Decision.Poison` sets this and class `:NACK_CLASS_POISON`.
+    * `reason` - `String.t()`. Empty, or at most 64 bytes of `[a-z0-9_.-]`.
+    * `class` - `Diavasi.Data.V1.NackClass.t()`.
+    * `retry_after_ms` - `non_neg_integer()`. Delay hint when class is `:NACK_CLASS_RETRY_AFTER`.
 
   ## Examples
 
       iex> nack = %Diavasi.Data.V1.Nack{batch_id: 3}
       iex> decoded = Diavasi.Data.V1.Nack.decode(Diavasi.Data.V1.Nack.encode(nack))
-      iex> decoded.batch_id
-      3
+      iex> {decoded.batch_id, decoded.attempt_id, decoded.poison, decoded.reason, decoded.retry_after_ms}
+      {3, 0, false, "", 0}
+      iex> poison = %Diavasi.Data.V1.Nack{
+      ...>   batch_id: 3,
+      ...>   attempt_id: 9,
+      ...>   poison: true,
+      ...>   reason: "demo_poison",
+      ...>   class: :NACK_CLASS_POISON
+      ...> }
+      iex> again = Diavasi.Data.V1.Nack.decode(Diavasi.Data.V1.Nack.encode(poison))
+      iex> {again.poison, again.class, again.reason, again.attempt_id}
+      {true, :NACK_CLASS_POISON, "demo_poison", 9}
   """
 
   use Protobuf, protoc_gen_elixir_version: "0.14.1", syntax: :proto3
 
   field(:batch_id, 1, type: :uint64, json_name: "batchId")
+  field(:attempt_id, 2, type: :uint64, json_name: "attemptId")
+  field(:poison, 3, type: :bool)
+  field(:reason, 4, type: :string)
+  field(:class, 5, type: Diavasi.Data.V1.NackClass, enum: true)
+  field(:retry_after_ms, 6, type: :uint64, json_name: "retryAfterMs")
+end
+
+defmodule Diavasi.Data.V1.Renew do
+  @moduledoc """
+  Extend the soft lease for a batch this stream still holds.
+
+  Needs a Diavasi server 0.15.0 or newer. A mismatch on `attempt_id` does not extend the lease.
+
+  ## Fields
+
+    * `batch_id` - `non_neg_integer()`.
+    * `attempt_id` - `non_neg_integer()`. Must match the current attempt.
+
+  ## Examples
+
+      iex> renew = %Diavasi.Data.V1.Renew{batch_id: 3, attempt_id: 9}
+      iex> decoded = Diavasi.Data.V1.Renew.decode(Diavasi.Data.V1.Renew.encode(renew))
+      iex> {decoded.batch_id, decoded.attempt_id}
+      {3, 9}
+  """
+
+  use Protobuf, protoc_gen_elixir_version: "0.14.1", syntax: :proto3
+
+  field(:batch_id, 1, type: :uint64, json_name: "batchId")
+  field(:attempt_id, 2, type: :uint64, json_name: "attemptId")
 end
 
 defmodule Diavasi.Data.V1.Heartbeat do
@@ -291,6 +381,7 @@ defmodule Diavasi.Data.V1.Envelope do
       * `{:flow_control, Diavasi.Data.V1.FlowControl.t()}`
       * `{:error, Diavasi.Data.V1.ErrorMessage.t()}`
       * `{:leave, Diavasi.Data.V1.Leave.t()}`
+      * `{:renew, Diavasi.Data.V1.Renew.t()}`
 
   On the wire the client prefixes `encode/1` with a gRPC frame: `<<0, byte_size::32-big, bytes::binary>>`.
 
@@ -325,4 +416,5 @@ defmodule Diavasi.Data.V1.Envelope do
   field(:flow_control, 10, type: Diavasi.Data.V1.FlowControl, json_name: "flowControl", oneof: 0)
   field(:error, 11, type: Diavasi.Data.V1.ErrorMessage, oneof: 0)
   field(:leave, 12, type: Diavasi.Data.V1.Leave, oneof: 0)
+  field(:renew, 13, type: Diavasi.Data.V1.Renew, oneof: 0)
 end
